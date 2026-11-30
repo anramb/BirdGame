@@ -1581,6 +1581,16 @@
         <div id="birdnetLoadProgress" class="hidden" style="height:5px; background:#e0e0e0; border-radius:3px; overflow:hidden; margin:5px 0 8px;">
             <div id="birdnetLoadProgressFill" style="height:100%; width:0%; background:#1565c0; transition:width 0.15s;"></div>
         </div>
+        <div id="birdnetDebugPanel" hidden style="margin:8px 0; padding:8px; border:1px solid #b8c7dd; border-radius:8px; background:#f4f7fb; text-align:left; font-size:0.72em;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <strong>BirdNET startup debug</strong>
+                <span>
+                    <button type="button" onclick="birdnetDebugCopyLog()" style="font-size:0.85em;">Copy Log</button>
+                    <button type="button" onclick="birdnetDebugClearLog()" style="font-size:0.85em;">Clear Log</button>
+                </span>
+            </div>
+            <pre id="birdnetDebugLog" style="max-height:260px; overflow:auto; white-space:pre-wrap; margin:6px 0 0; color:#243447;"></pre>
+        </div>
 
         <!-- PROGRESS SECTION -->
         <div class="section hidden" id="progressSection">
@@ -2416,10 +2426,73 @@
             if (open) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
 
+        const birdnetDebugEnabled = new URLSearchParams(window.location.search).get('birdnetDebug') === '1';
+        const birdnetDebugStartedAt = performance.now();
+        let birdnetDebugEntries = [];
+
+        function birdnetDebugLog(eventName, details) {
+            if (!birdnetDebugEnabled) return;
+            const elapsedMs = performance.now() - birdnetDebugStartedAt;
+            const timestamp = new Date().toISOString();
+            let detailText = '';
+            if (details !== undefined) {
+                try { detailText = ' ' + JSON.stringify(details); } catch (error) { detailText = ' [details unavailable]'; }
+            }
+            birdnetDebugEntries.push({ timestamp, elapsedMs, eventName, detailText });
+            const log = document.getElementById('birdnetDebugLog');
+            if (log) {
+                log.textContent = birdnetDebugEntries.map((entry) =>
+                    entry.timestamp + ' +' + entry.elapsedMs.toFixed(1) + 'ms ' + entry.eventName + entry.detailText
+                ).join('\\n');
+                log.scrollTop = log.scrollHeight;
+            }
+        }
+
+        function birdnetDebugClearLog() {
+            if (!birdnetDebugEnabled) return;
+            birdnetDebugEntries = [];
+            birdnetDebugLog('Diagnostic log cleared');
+        }
+
+        async function birdnetDebugCopyLog() {
+            if (!birdnetDebugEnabled) return;
+            const text = birdnetDebugEntries.map((entry) =>
+                entry.timestamp + ' +' + entry.elapsedMs.toFixed(1) + 'ms ' + entry.eventName + entry.detailText
+            ).join('\\n');
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(text);
+                } else {
+                    const area = document.createElement('textarea');
+                    area.value = text;
+                    document.body.appendChild(area);
+                    area.select();
+                    document.execCommand('copy');
+                    area.remove();
+                }
+                birdnetDebugLog('Diagnostic log copied');
+            } catch (error) {
+                birdnetDebugLog('Diagnostic log copy failed', { message: error && error.message });
+            }
+        }
+
+        if (birdnetDebugEnabled) {
+            document.getElementById('birdnetDebugPanel').hidden = false;
+            birdnetDebugLog('Debug panel activated', {
+                userAgent: navigator.userAgent,
+                platform: navigator.platform || 'not supported',
+                deviceMemory: navigator.deviceMemory === undefined ? 'not supported' : navigator.deviceMemory,
+                hardwareConcurrency: navigator.hardwareConcurrency === undefined ? 'not supported' : navigator.hardwareConcurrency,
+                screen: window.screen.width + 'x' + window.screen.height,
+                standalone: window.matchMedia('(display-mode: standalone)').matches || !!window.navigator.standalone,
+            });
+        }
+
         // ===========================
         // Initialization
         // ===========================
         async function initApp() {
+            birdnetDebugLog('initApp() start');
             initBirdSoundSettings();
             const returnRequested = new URLSearchParams(window.location.search).get('returnToSoundId') === '1';
             if (returnRequested) await restoreSoundIdReturnSession();
@@ -2454,6 +2527,7 @@
                 document.querySelector('.subtitle').textContent =
                     'Feature database not loaded. Run preprocessing first.';
             }
+            birdnetDebugLog('initApp() complete');
         }
 
         function populateFilters() {
@@ -2541,6 +2615,7 @@
         // ===========================
         let _recordToggleBusy = false;
         async function toggleRecording() {
+            birdnetDebugLog('Record button pressed', { isRecording });
             if (_recordToggleBusy) return; // prevent double-tap (touch + click)
             _recordToggleBusy = true;
             setTimeout(() => { _recordToggleBusy = false; }, 600);
@@ -2799,10 +2874,15 @@
         }
 
         async function ensureBirdNetLoaded(progressEl, useLocalFiles, modelInputId, labelsInputId, uiCallbacks) {
+            const ensureStart = performance.now();
+            birdnetDebugLog('ensureBirdNetLoaded() start', { alreadyLoaded: !!(birdNetEngine && birdNetEngine.isLoaded), promiseInFlight: !!birdnetLoadPromise });
             if (!birdNetEngine) {
                 birdNetEngine = new BirdNetInference();
             }
-            if (birdNetEngine.isLoaded) return true;
+            if (birdNetEngine.isLoaded) {
+                birdnetDebugLog('ensureBirdNetLoaded() complete — existing session reused', { durationMs: performance.now() - ensureStart });
+                return true;
+            }
             if (birdnetLoadPromise) return birdnetLoadPromise;
 
             const callbacks = uiCallbacks || {};
@@ -2832,9 +2912,12 @@
             })();
 
             try {
-                return await birdnetLoadPromise;
+                const result = await birdnetLoadPromise;
+                birdnetDebugLog('ensureBirdNetLoaded() complete — new load', { durationMs: performance.now() - ensureStart, result });
+                return result;
             } catch (err) {
                 birdnetLoadPromise = null;
+                birdnetDebugLog('ensureBirdNetLoaded() error', { durationMs: performance.now() - ensureStart, message: err && err.message });
                 throw err;
             }
         }
@@ -2910,12 +2993,20 @@
         }
 
         async function preloadBirdNet() {
+            const preloadStart = performance.now();
+            birdnetDebugLog('preloadBirdNet() start');
             let db = null;
             let shouldShowOfflineModelPrompt = false;
             try {
+                birdnetDebugLog('IndexedDB model lookup start');
                 db = await openOfflineDB();
                 const modelStatus = await getBirdnetModelStatus(db);
                 shouldShowOfflineModelPrompt = modelStatus.status !== 'ready';
+                birdnetDebugLog('IndexedDB model lookup end', {
+                    status: modelStatus.status,
+                    hasMetadata: !!modelStatus.metadata,
+                    durationMs: performance.now() - preloadStart,
+                });
             } catch (error) {
                 console.warn('[BirdNET offline model startup check] failed:', error);
             } finally {
@@ -2932,8 +3023,10 @@
                 });
                 updateBirdNetLoadUi('BirdNET V3 model ready');
                 if (button) button.disabled = false;
+                birdnetDebugLog('preloadBirdNet() complete', { durationMs: performance.now() - preloadStart, reusedSession: !!(birdNetEngine && birdNetEngine.isLoaded) });
             } catch (err) {
                 console.error('[BirdNET preload] failed:', err);
+                birdnetDebugLog('preloadBirdNet() error', { durationMs: performance.now() - preloadStart, message: err && err.message });
                 updateBirdNetLoadUi('BirdNET could not load. Please reload the page.');
                 showBirdnetOfflineModelPrompt();
             }
@@ -5278,6 +5371,7 @@
         }
 
         async function startBirdNetLiveIdentification() {
+            birdnetDebugLog('startBirdNetLiveIdentification() start');
             if (isRecording) {
                 birdnetSetProgress('Stop normal recording before starting BirdNET live listening.', null);
                 updateBirdNetButtonState();
@@ -5297,20 +5391,26 @@
                 birdnetSetProgress('Loading BirdNET V3 model…', 5);
                 const loaded = await ensureBirdNetLoaded({ textContent: '' }, false, null, null);
                 if (!loaded) throw new Error('BirdNET model could not be loaded.');
+                birdnetDebugLog('Live acoustic model ready');
 
+                birdnetDebugLog('Geo initialization start (non-blocking)');
                 const liveGeoPromise = ensureGeoContext((msg) => birdnetSetProgress(msg, null));
                 liveGeoPromise.then((context) => {
                     if (runId === birdnetLiveRunId) {
+                        birdnetDebugLog('Geo initialization complete', { computed: !!(context && context.computed) });
                         logBirdNetProductionGeoContext('live', context);
                     }
                 }).catch((err) => {
                     if (runId === birdnetLiveRunId) {
+                        birdnetDebugLog('Geo initialization error', { message: err && err.message });
                         console.warn('[BirdNET production live] Geo unavailable; continuing:', err);
                     }
                 });
 
                 birdnetSetProgress('Requesting microphone permission…', 10);
+                birdnetDebugLog('BirdRecorder construction start');
                 const liveRecorder = new BirdRecorder();
+                birdnetDebugLog('BirdRecorder construction complete');
                 liveRecorder.setGain(gainDb);
                 const accumulator = new BirdDetectionAccumulator();
                 const candidateAggregator = createBirdNetProductionCandidateAggregator();
@@ -5321,6 +5421,11 @@
                     strideSec: top20TestMode ? 3 : (overlapTestMode ? 1.5 : 3),
                     maxQueueSize: 2,
                     topNPerWindow: top20TestMode ? 20 : 5,
+                });
+                birdnetDebugLog('ContinuousBirdNetProcessor construction complete', {
+                    windowSec: processor.windowSec,
+                    strideSec: processor.strideSec,
+                    topNPerWindow: processor.topNPerWindow,
                 });
                 birdnetLiveRecorder = liveRecorder;
                 birdnetLiveProcessor = processor;
@@ -5341,6 +5446,7 @@
                 let windowsCompleted = 0;
                 let windowsDropped = 0;
                 let windowsFailed = 0;
+                let firstPcmReceived = false;
                 birdnetLiveSessionId = crypto.randomUUID
                     ? crypto.randomUUID()
                     : 'sound-id-history-' + Date.now() + '-' + Math.random().toString(36).slice(2);
@@ -5402,6 +5508,9 @@
                 } : null;
                 processor.onWindowResult = (topN, windowInfo) => {
                     if (!birdnetLiveActive || runId !== birdnetLiveRunId) return;
+                    if (windowsCompleted === 0) {
+                        birdnetDebugLog('First BirdNET window/inference result ready', { windowIndex: windowInfo.windowIndex });
+                    }
                     windowsCompleted++;
                     birdnetLiveSessionDetections.push({
                         windowIndex: windowInfo.windowIndex,
@@ -5594,6 +5703,7 @@
                         sampleRate: windowInfo.sampleRate,
                         numWindows: windowsCompleted,
                     }, runId);
+                    if (windowsCompleted === 1) birdnetDebugLog('First identification result displayed');
                     birdnetSetProgress(
                         'Listening… window ' + (windowInfo.windowIndex + 1) +
                         ' analyzed (' + windowsCompleted + ' completed, ' + windowsDropped + ' dropped).',
@@ -5644,11 +5754,18 @@
                 };
                 liveRecorder.onRawPcmChunk = (samples, sampleRate) => {
                     if (birdnetLiveActive && runId === birdnetLiveRunId) {
+                        if (!firstPcmReceived) {
+                            firstPcmReceived = true;
+                            birdnetDebugLog('First microphone PCM data received', { samples: samples.length, sampleRate });
+                        }
                         processor.feedAudioStream(samples, sampleRate);
                     }
                 };
 
+                const recorderStartAt = performance.now();
+                birdnetDebugLog('BirdRecorder.start() start (includes getUserMedia/AudioContext/MediaRecorder internals)');
                 const started = await liveRecorder.start();
+                birdnetDebugLog('BirdRecorder.start() end', { durationMs: performance.now() - recorderStartAt, started });
                 if (!started) throw new Error('Microphone access denied or unavailable.');
                 if (runId !== birdnetLiveRunId) {
                     liveRecorder.onRawPcmChunk = null;
@@ -5658,6 +5775,7 @@
 
                 birdnetLiveActive = true;
                 birdnetLiveStarting = false;
+                birdnetDebugLog('BirdNET live recording/listening ready');
                 birdnetLiveRevealedRecordArea = document.getElementById('recordArea').classList.contains('hidden');
                 document.getElementById('recordArea').classList.remove('hidden');
                 document.getElementById('recordBtn').disabled = true;
@@ -5833,6 +5951,7 @@
         }
 
         async function runBirdNetIdentification() {
+            birdnetDebugLog('Identify with BirdNET button pressed', { inputMode });
             if (birdnetLiveActive) {
                 await stopBirdNetLiveIdentification();
                 return;
@@ -7595,7 +7714,10 @@
         // ===========================
         // Init on load
         // ===========================
-        window.addEventListener('DOMContentLoaded', initApp);
+        window.addEventListener('DOMContentLoaded', () => {
+            birdnetDebugLog('DOMContentLoaded');
+            initApp();
+        });
     </script>
     <script data-goatcounter="https://anramb.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
     <div id="birdImageOverlay" class="bird-image-overlay" role="dialog" aria-modal="true" aria-hidden="true" onclick="closeBirdImageOverlay(event)">
