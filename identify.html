@@ -5152,6 +5152,7 @@
 
         async function stopBirdNetLiveIdentification() {
             if (!birdnetLiveActive && !birdnetLiveStarting) return;
+            const stoppedRunId = birdnetLiveRunId;
             birdnetLiveActive = false;
             birdnetLiveStarting = false;
             birdnetLiveRunId++;
@@ -5368,6 +5369,12 @@
             birdnetLiveSessionId = null;
             birdnetLiveSessionStartedAt = null;
             birdnetLiveSessionDetections = [];
+            if (birdnetLiveRunId === stoppedRunId + 1 && !birdnetLiveActive && !birdnetLiveStarting) {
+                const progressSection = document.getElementById('progressSection');
+                const progressMessage = document.getElementById('progressMessage');
+                if (progressMessage) progressMessage.textContent = '';
+                if (progressSection) progressSection.classList.add('hidden');
+            }
         }
 
         async function startBirdNetLiveIdentification() {
@@ -5394,7 +5401,9 @@
                 birdnetDebugLog('Live acoustic model ready');
 
                 birdnetDebugLog('Geo initialization start (non-blocking)');
-                const liveGeoPromise = ensureGeoContext((msg) => birdnetSetProgress(msg, null));
+                const liveGeoPromise = ensureGeoContext((msg) => {
+                    if (runId === birdnetLiveRunId) birdnetSetProgress(msg, null);
+                });
                 liveGeoPromise.then((context) => {
                     if (runId === birdnetLiveRunId) {
                         birdnetDebugLog('Geo initialization complete', { computed: !!(context && context.computed) });
