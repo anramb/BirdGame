@@ -755,6 +755,53 @@
             box-shadow: none;
         }
 
+        /* BirdNET Sound ID record control */
+        #birdnetIdentifyBtn {
+            width: 72px;
+            height: 72px;
+            padding: 0;
+            margin: 8px auto 0;
+            border: 4px solid #e53935;
+            border-radius: 50%;
+            background: #fff !important;
+            color: transparent;
+            font-size: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s;
+        }
+        #birdnetIdentifyBtn::before {
+            content: '';
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            background: #e53935;
+        }
+        #birdnetIdentifyBtn.birdnet-listening {
+            background: #e53935 !important;
+            animation: birdnet-record-pulse 1.5s ease-out infinite;
+        }
+        #birdnetIdentifyBtn.birdnet-listening::before {
+            width: 24px;
+            height: 24px;
+            border-radius: 4px;
+            background: #fff;
+        }
+        #birdnetIdentifyBtn:disabled {
+            background: #ccc !important;
+            border-color: #aaa;
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+            animation: none;
+        }
+        #birdnetIdentifyBtn:disabled::before { background: #888; }
+        @keyframes birdnet-record-pulse {
+            0% { box-shadow: 0 0 0 0 rgba(229,57,53,0.5); }
+            100% { box-shadow: 0 0 0 20px rgba(229,57,53,0); }
+        }
+
         /* --- Results --- */
         .result-card {
             background: white;
@@ -5218,6 +5265,7 @@
             stopBirdNetLiveSpectrogram();
 
             document.getElementById('birdnetIdentifyBtn').textContent = 'Identify with BirdNET';
+            document.getElementById('birdnetIdentifyBtn').classList.remove('birdnet-listening');
             updateBirdNetButtonState();
             document.getElementById('recordBtn').disabled = false;
             if (birdnetLiveRevealedRecordArea) {
@@ -5611,6 +5659,7 @@
                 document.getElementById('recordBtn').disabled = true;
                 document.getElementById('recordStatus').textContent = 'BirdNET listening… use the same button to stop';
                 document.getElementById('birdnetIdentifyBtn').textContent = 'Stop BirdNET Listening';
+                document.getElementById('birdnetIdentifyBtn').classList.add('birdnet-listening');
                 updateBirdNetButtonState();
                 startBirdNetLiveSpectrogram(liveRecorder, runId);
                 birdnetSetProgress('Listening… waiting for the first 3-second BirdNET window.', null);
@@ -5636,6 +5685,7 @@
                 birdnetLiveSessionDetections = [];
                 stopBirdNetLiveSpectrogram();
                 document.getElementById('birdnetIdentifyBtn').textContent = 'Identify with BirdNET';
+                document.getElementById('birdnetIdentifyBtn').classList.remove('birdnet-listening');
                 updateBirdNetButtonState();
                 document.getElementById('recordBtn').disabled = false;
                 birdnetSetProgress('BirdNET live listening failed: ' + err.message, null);
