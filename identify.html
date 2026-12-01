@@ -2427,7 +2427,7 @@
         }
 
         const birdnetDebugEnabled = new URLSearchParams(window.location.search).get('birdnetDebug') === '1';
-        const birdnetDebugStartedAt = performance.now();
+        const birdnetDebugStartedAt = birdnetDebugEnabled ? performance.now() : 0;
         let birdnetDebugEntries = [];
 
         function birdnetDebugLog(eventName, details) {
@@ -2447,6 +2447,8 @@
                 log.scrollTop = log.scrollHeight;
             }
         }
+
+        window.birdnetDebugLog = birdnetDebugLog;
 
         function birdnetDebugClearLog() {
             if (!birdnetDebugEnabled) return;
@@ -2874,13 +2876,13 @@
         }
 
         async function ensureBirdNetLoaded(progressEl, useLocalFiles, modelInputId, labelsInputId, uiCallbacks) {
-            const ensureStart = performance.now();
+            const ensureStart = birdnetDebugEnabled ? performance.now() : 0;
             birdnetDebugLog('ensureBirdNetLoaded() start', { alreadyLoaded: !!(birdNetEngine && birdNetEngine.isLoaded), promiseInFlight: !!birdnetLoadPromise });
             if (!birdNetEngine) {
                 birdNetEngine = new BirdNetInference();
             }
             if (birdNetEngine.isLoaded) {
-                birdnetDebugLog('ensureBirdNetLoaded() complete — existing session reused', { durationMs: performance.now() - ensureStart });
+                birdnetDebugLog('ensureBirdNetLoaded() complete — existing session reused', { durationMs: birdnetDebugEnabled ? performance.now() - ensureStart : undefined });
                 return true;
             }
             if (birdnetLoadPromise) return birdnetLoadPromise;
@@ -2913,11 +2915,11 @@
 
             try {
                 const result = await birdnetLoadPromise;
-                birdnetDebugLog('ensureBirdNetLoaded() complete — new load', { durationMs: performance.now() - ensureStart, result });
+                birdnetDebugLog('ensureBirdNetLoaded() complete — new load', { durationMs: birdnetDebugEnabled ? performance.now() - ensureStart : undefined, result });
                 return result;
             } catch (err) {
                 birdnetLoadPromise = null;
-                birdnetDebugLog('ensureBirdNetLoaded() error', { durationMs: performance.now() - ensureStart, message: err && err.message });
+                birdnetDebugLog('ensureBirdNetLoaded() error', { durationMs: birdnetDebugEnabled ? performance.now() - ensureStart : undefined, message: err && err.message });
                 throw err;
             }
         }
@@ -2993,7 +2995,7 @@
         }
 
         async function preloadBirdNet() {
-            const preloadStart = performance.now();
+            const preloadStart = birdnetDebugEnabled ? performance.now() : 0;
             birdnetDebugLog('preloadBirdNet() start');
             let db = null;
             let shouldShowOfflineModelPrompt = false;
@@ -3005,7 +3007,7 @@
                 birdnetDebugLog('IndexedDB model lookup end', {
                     status: modelStatus.status,
                     hasMetadata: !!modelStatus.metadata,
-                    durationMs: performance.now() - preloadStart,
+                    durationMs: birdnetDebugEnabled ? performance.now() - preloadStart : undefined,
                 });
             } catch (error) {
                 console.warn('[BirdNET offline model startup check] failed:', error);
@@ -3023,10 +3025,10 @@
                 });
                 updateBirdNetLoadUi('BirdNET V3 model ready');
                 if (button) button.disabled = false;
-                birdnetDebugLog('preloadBirdNet() complete', { durationMs: performance.now() - preloadStart, reusedSession: !!(birdNetEngine && birdNetEngine.isLoaded) });
+                birdnetDebugLog('preloadBirdNet() complete', { durationMs: birdnetDebugEnabled ? performance.now() - preloadStart : undefined, reusedSession: !!(birdNetEngine && birdNetEngine.isLoaded) });
             } catch (err) {
                 console.error('[BirdNET preload] failed:', err);
-                birdnetDebugLog('preloadBirdNet() error', { durationMs: performance.now() - preloadStart, message: err && err.message });
+                birdnetDebugLog('preloadBirdNet() error', { durationMs: birdnetDebugEnabled ? performance.now() - preloadStart : undefined, message: err && err.message });
                 updateBirdNetLoadUi('BirdNET could not load. Please reload the page.');
                 showBirdnetOfflineModelPrompt();
             }
@@ -5771,10 +5773,10 @@
                     }
                 };
 
-                const recorderStartAt = performance.now();
+                const recorderStartAt = birdnetDebugEnabled ? performance.now() : 0;
                 birdnetDebugLog('BirdRecorder.start() start (includes getUserMedia/AudioContext/MediaRecorder internals)');
                 const started = await liveRecorder.start();
-                birdnetDebugLog('BirdRecorder.start() end', { durationMs: performance.now() - recorderStartAt, started });
+                birdnetDebugLog('BirdRecorder.start() end', { durationMs: birdnetDebugEnabled ? performance.now() - recorderStartAt : undefined, started });
                 if (!started) throw new Error('Microphone access denied or unavailable.');
                 if (runId !== birdnetLiveRunId) {
                     liveRecorder.onRawPcmChunk = null;

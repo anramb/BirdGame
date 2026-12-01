@@ -30,6 +30,13 @@
     }
   };
 
+  const debugTimingEnabled = typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("birdnetDebug") === "1";
+  const debugTiming = (eventName, details) => {
+    if (!debugTimingEnabled || !root || typeof root.birdnetDebugLog !== "function") return;
+    root.birdnetDebugLog(eventName, details);
+  };
+
   const CONFIG = {
     // Served from THIS app's own origin (models/ folder), not fetched from
     // Zenodo directly — Zenodo does not send permissive CORS headers for
@@ -107,15 +114,26 @@
 
   async function fetchWithCache(url, onProgress) {
     if (typeof caches === "undefined") {
-      return { response: await readResponseWithProgress(await fetch(url), onProgress), fromCache: false };
+      debugTiming("Cache Storage unavailable", { url });
+      const networkStart = debugTimingEnabled ? performance.now() : 0;
+      debugTiming("Network fetch START", { url, reason: "cache-storage-unavailable" });
+      const response = await fetch(url);
+      debugTiming("Network fetch COMPLETE", { url, durationMs: performance.now() - networkStart, status: response.status });
+      return { response: await readResponseWithProgress(response, onProgress), fromCache: false };
     }
     try {
+      const cacheStart = debugTimingEnabled ? performance.now() : 0;
+      debugTiming("Cache lookup START", { url, cacheName: CONFIG.CACHE_NAME });
       const cache = await caches.open(CONFIG.CACHE_NAME);
       const cached = await cache.match(url);
+      debugTiming("Cache lookup COMPLETE", { url, hit: !!cached, durationMs: performance.now() - cacheStart });
       if (cached) {
         return { response: await readResponseWithProgress(cached, onProgress), fromCache: true };
       }
+      const networkStart = debugTimingEnabled ? performance.now() : 0;
+      debugTiming("Network fetch START", { url, reason: "cache-miss" });
       const response = await fetch(url);
+      debugTiming("Network fetch COMPLETE", { url, durationMs: performance.now() - networkStart, status: response.status });
       if (response.ok) {
         // Response bodies can only be consumed once — cache a clone, use
         // the original for the caller.
@@ -127,7 +145,11 @@
     } catch (err) {
       console.error("[BIRDNET DEBUG] fetchWithCache() Cache Storage error", { url, error: err, message: err && err.message });
       console.warn("[BirdNetInference] Cache Storage unavailable, falling back to plain fetch:", err);
-      return { response: await readResponseWithProgress(await fetch(url), onProgress), fromCache: false };
+      const networkStart = debugTimingEnabled ? performance.now() : 0;
+      debugTiming("Network fetch START", { url, reason: "cache-error-fallback" });
+      const response = await fetch(url);
+      debugTiming("Network fetch COMPLETE", { url, durationMs: performance.now() - networkStart, status: response.status });
+      return { response: await readResponseWithProgress(response, onProgress), fromCache: false };
     }
   }
 
@@ -139,33 +161,42 @@
 
   async function getOfflineBirdnetModelBlob() {
     if (typeof indexedDB === "undefined" || typeof Blob === "undefined") return null;
+    const lookupStart = debugTimingEnabled ? performance.now() : 0;
+    debugTiming("IndexedDB Blob lookup START", { key: OFFLINE_BIRDNET_MODEL_KEY });
     return new Promise((resolve) => {
       let db = null;
+      let finished = false;
+      const finish = (blob, reason) => {
+        if (finished) return;
+        finished = true;
+        const valid = blob instanceof Blob && blob.size === OFFLINE_BIRDNET_MODEL_EXPECTED_BYTES;
+        debugTiming("IndexedDB Blob lookup COMPLETE", {
+          found: blob instanceof Blob,
+          valid,
+          sizeBytes: blob instanceof Blob ? blob.size : 0,
+          reason,
+          durationMs: debugTimingEnabled ? performance.now() - lookupStart : undefined,
+        });
+        if (db) db.close();
+        resolve(valid ? blob : null);
+      };
       const request = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
-      request.onerror = () => resolve(null);
+      request.onerror = () => finish(null, "open-error");
       request.onupgradeneeded = () => {
         request.transaction.abort();
-        resolve(null);
+        finish(null, "database-upgrade-needed");
       };
       request.onsuccess = () => {
         db = request.result;
         if (!db.objectStoreNames.contains(OFFLINE_AUDIO_STORE)) {
-          db.close();
-          resolve(null);
+          finish(null, "audio-store-missing");
           return;
         }
         const getRequest = db.transaction(OFFLINE_AUDIO_STORE, "readonly")
           .objectStore(OFFLINE_AUDIO_STORE)
           .get(OFFLINE_BIRDNET_MODEL_KEY);
-        getRequest.onsuccess = () => {
-          const blob = getRequest.result;
-          db.close();
-          resolve(blob instanceof Blob && blob.size === OFFLINE_BIRDNET_MODEL_EXPECTED_BYTES ? blob : null);
-        };
-        getRequest.onerror = () => {
-          db.close();
-          resolve(null);
-        };
+        getRequest.onsuccess = () => finish(getRequest.result || null, "read-complete");
+        getRequest.onerror = () => finish(null, "read-error");
       };
     });
   }
@@ -189,23 +220,29 @@
     };
     console.log("[BIRDNET DEBUG] typeof window.ort", typeof window.ort);
     if (typeof window.ort !== "undefined") {
+      debugTiming('ORT already present');
       debugStatus("DEBUG 2: ORT JS loaded");
       debugStatus("DEBUG 3: window.ort ready");
       configureOrtWasmPath();
+      debugTiming('wasmPaths configured', { wasmPaths: window.ort.env && window.ort.env.wasm && window.ort.env.wasm.wasmPaths });
       debugStatus("DEBUG 4: WASM path configured");
       return Promise.resolve();
     }
     if (ortLoadingPromise) return ortLoadingPromise;
     ortLoadingPromise = new Promise((resolve, reject) => {
       const script = document.createElement("script");
+      const scriptLoadStart = debugTimingEnabled ? performance.now() : 0;
+      debugTiming('ORT script load START', { src: "models/onnxruntime/ort.min.js" });
       script.src = "models/onnxruntime/ort.min.js";
       console.log("[BIRDNET DEBUG] ORT script element created", script.src);
       script.onload = () => {
+        debugTiming('ORT script load COMPLETE', { durationMs: debugTimingEnabled ? performance.now() - scriptLoadStart : undefined });
         console.log("[BIRDNET DEBUG] ORT script.onload fired");
         debugStatus("DEBUG 2: ORT JS loaded");
         console.log("[BIRDNET DEBUG] typeof window.ort", typeof window.ort);
         debugStatus("DEBUG 3: window.ort ready");
         configureOrtWasmPath();
+        debugTiming('wasmPaths configured', { wasmPaths: window.ort.env && window.ort.env.wasm && window.ort.env.wasm.wasmPaths });
         debugStatus("DEBUG 4: WASM path configured");
         resolve();
       };
@@ -446,6 +483,7 @@
     async loadModel(onStatus, onProgress) {
       const status = onStatus || (() => {});
       const birdnetLoadTiming = { start: performance.now() };
+      debugTiming('loadModel() START');
       console.log('[BIRDNET LOAD START]', { performanceNow: birdnetLoadTiming.start });
       status("Loading ONNX Runtime Web…");
       try {
@@ -468,7 +506,10 @@
         if (offlineBlob) {
           console.log('[BIRDNET DEBUG] using validated IndexedDB model Blob', { bytes: offlineBlob.size });
           status("Loading BirdNET V3 model from offline storage…");
+          const arrayBufferStart = debugTimingEnabled ? performance.now() : 0;
+          debugTiming('Blob.arrayBuffer() START', { source: 'IndexedDB', sizeBytes: offlineBlob.size });
           modelBuffer = await offlineBlob.arrayBuffer();
+          debugTiming('Blob.arrayBuffer() COMPLETE', { source: 'IndexedDB', durationMs: debugTimingEnabled ? performance.now() - arrayBufferStart : undefined, sizeBytes: modelBuffer.byteLength });
           modelFromOffline = true;
           debugStatus("DEBUG 6: Model loaded");
         } else {
@@ -486,7 +527,10 @@
             throw new Error(`BirdNET model fetch failed with HTTP ${modelResp.status} — check that ${CONFIG.MODEL_URL} exists on this server.`);
           }
           status(modelFromCache ? "Loading BirdNET V3 model from browser cache (instant, no re-download)…" : "Downloading BirdNET V3 model (first time only, ~68MB)…");
+          const arrayBufferStart = debugTimingEnabled ? performance.now() : 0;
+          debugTiming('response.arrayBuffer() START', { source: modelFromCache ? 'Cache Storage' : 'network' });
           modelBuffer = await modelResp.arrayBuffer();
+          debugTiming('response.arrayBuffer() COMPLETE', { source: modelFromCache ? 'Cache Storage' : 'network', durationMs: debugTimingEnabled ? performance.now() - arrayBufferStart : undefined, sizeBytes: modelBuffer.byteLength });
           console.log('[BIRDNET DEBUG] model arrayBuffer() resolved', { bytes: modelBuffer.byteLength });
           debugStatus("DEBUG 6: Model loaded");
         }
@@ -498,22 +542,26 @@
           fromOffline: modelFromOffline,
         });
 
+        debugTiming('Labels request START', { url: CONFIG.LABELS_URL });
         console.log('[BIRDNET DEBUG] labels fetch begin', CONFIG.LABELS_URL);
         const labelsResult = await fetchWithCache(CONFIG.LABELS_URL);
         const labelsResp = labelsResult.response;
         labelsFromCache = labelsResult.fromCache;
+        debugTiming('Labels response available', { fromCache: labelsFromCache, ok: labelsResp.ok, status: labelsResp.status });
         console.log('[BIRDNET DEBUG] labels fetch resolved', { url: CONFIG.LABELS_URL, fromCache: labelsFromCache, ok: labelsResp.ok, status: labelsResp.status });
         if (!labelsResp.ok) {
           throw new Error(`BirdNET labels fetch failed with HTTP ${labelsResp.status} — check that ${CONFIG.LABELS_URL} exists on this server.`);
         }
         status(labelsFromCache ? "Loading BirdNET V3 labels from browser cache…" : "Downloading BirdNET V3 labels…");
         labelsText = await labelsResp.text();
+        debugTiming('Labels text obtained', { characters: labelsText.length });
         console.log('[BIRDNET DEBUG] labels text resolved', { characters: labelsText.length });
         debugStatus("DEBUG 8: Labels loaded");
 
         this.loadedFromCache = !modelFromOffline && modelFromCache && labelsFromCache;
         status("Model downloaded ✓ Preparing AI engine…");
       } catch (err) {
+        debugTiming('loadModel() model/labels ERROR', { message: err && err.message });
         console.error('[BIRDNET DEBUG] model/labels loading error', {
           modelUrl: CONFIG.MODEL_URL,
           labelsUrl: CONFIG.LABELS_URL,
@@ -536,6 +584,7 @@
         console.log('[BIRDNET DEBUG] BirdNET loadModel() complete', loadInfo);
         return loadInfo;
       } catch (err) {
+        debugTiming('loadModel() session ERROR', { message: err && err.message });
         console.error('[BIRDNET DEBUG] BirdNET loadModel() error', {
           error: err,
           message: err && err.message,
@@ -569,12 +618,16 @@
 
     async _finishLoad(modelBuffer, labelsText, tStart, status, birdnetLoadTiming) {
       const timing = birdnetLoadTiming || { start: tStart };
+      debugTiming('parseLabelsCsv() START');
       const rows = parseLabelsCsv(labelsText);
+      debugTiming('parseLabelsCsv() COMPLETE', { labelCount: rows.length });
       console.log('[BIRDNET DEBUG] labels parsed', { rows: rows.length });
       if (!rows.length) {
         throw new Error("BirdNET labels CSV parsed to zero rows.");
       }
+      debugTiming('verifyLabelOrdering() START', { labelCount: rows.length });
       const mismatches = verifyLabelOrdering(rows);
+      debugTiming('verifyLabelOrdering() COMPLETE', { labelCount: rows.length, mismatches });
       if (mismatches > 0) {
         console.warn(`[BirdNetInference] ${mismatches} label row(s) have an "idx" that does not match row position.`);
       }
@@ -582,6 +635,7 @@
       debugStatus("DEBUG 9: Creating inference session");
       status("Initializing ONNX Runtime Web session (WASM)…");
       timing.sessionCreateStart = performance.now();
+      debugTiming('InferenceSession.create() START', { executionProvider: 'wasm', modelBytes: modelBuffer.byteLength });
       console.log('[BIRDNET LOAD SESSION CREATE START]', { performanceNow: timing.sessionCreateStart });
       console.log('[BIRDNET DEBUG] InferenceSession.create() begin', { executionProviders: ["wasm"] });
       // WASM is the only viable execution provider for this model (its
@@ -603,18 +657,32 @@
       debugStatus("DEBUG 10: Inference session ready");
       console.log('[BIRDNET DEBUG] InferenceSession.create() resolved');
       timing.sessionCreateComplete = performance.now();
+      debugTiming('InferenceSession.create() COMPLETE', {
+        executionProvider: 'wasm',
+        modelBytes: modelBuffer.byteLength,
+        durationMs: debugTimingEnabled ? timing.sessionCreateComplete - timing.sessionCreateStart : undefined,
+      });
       console.log('[BIRDNET LOAD SESSION CREATE COMPLETE]', { performanceNow: timing.sessionCreateComplete });
       this.labelRows = rows;
       this.isLoaded = true;
       const readyNow = performance.now();
       this.loadInfo = { loadMs: readyNow - tStart, labelCount: rows.length };
+      const totalLoadMs = readyNow - timing.start;
+      const sessionCreateMs = timing.sessionCreateComplete - timing.sessionCreateStart;
+      debugTiming('loadModel() COMPLETE', {
+        totalLoadMs,
+        sessionCreateMs,
+        modelBytes: modelBuffer.byteLength,
+        fromCache: this.loadedFromCache,
+        isLoaded: this.isLoaded,
+      });
       console.log('[BIRDNET LOAD TIMING]', {
         performanceNow: readyNow,
         modelBytes: modelBuffer.byteLength,
         modelFetchMs: timing.modelResponseComplete !== undefined
           ? timing.modelResponseComplete - timing.start : null,
-        sessionCreateMs: timing.sessionCreateComplete - timing.sessionCreateStart,
-        totalLoadMs: readyNow - timing.start,
+        sessionCreateMs,
+        totalLoadMs,
         fromCache: this.loadedFromCache,
         hardwareConcurrency: typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : null,
         userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
