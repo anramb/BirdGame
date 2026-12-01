@@ -37,6 +37,33 @@
     root.birdnetDebugLog(eventName, details);
   };
 
+  const logOrtWasmCapabilities = () => {
+    if (!debugTimingEnabled || typeof window === "undefined" || !window.ort) return;
+    const wasm = window.ort.env && window.ort.env.wasm;
+    const readSetting = (key) => wasm && Object.prototype.hasOwnProperty.call(wasm, key)
+      ? wasm[key]
+      : "not exposed";
+    debugTiming("ORT/WASM capability snapshot", {
+      configured: {
+        numThreads: readSetting("numThreads"),
+        simd: readSetting("simd"),
+        wasmPaths: readSetting("wasmPaths"),
+        proxy: readSetting("proxy"),
+        worker: readSetting("worker"),
+        initTimeout: readSetting("initTimeout"),
+      },
+      browserCapabilities: {
+        typeofSharedArrayBuffer: typeof SharedArrayBuffer,
+        windowSharedArrayBuffer: typeof window.SharedArrayBuffer !== "undefined",
+        crossOriginIsolated: typeof crossOriginIsolated === "undefined" ? "not supported" : crossOriginIsolated,
+        hardwareConcurrency: typeof navigator !== "undefined" && navigator.hardwareConcurrency !== undefined
+          ? navigator.hardwareConcurrency
+          : "not supported",
+      },
+      note: "Values are observed only; no ORT setting was changed.",
+    });
+  };
+
   const CONFIG = {
     // Served from THIS app's own origin (models/ folder), not fetched from
     // Zenodo directly — Zenodo does not send permissive CORS headers for
@@ -225,6 +252,7 @@
       debugStatus("DEBUG 3: window.ort ready");
       configureOrtWasmPath();
       debugTiming('wasmPaths configured', { wasmPaths: window.ort.env && window.ort.env.wasm && window.ort.env.wasm.wasmPaths });
+      logOrtWasmCapabilities();
       debugStatus("DEBUG 4: WASM path configured");
       return Promise.resolve();
     }
@@ -243,6 +271,7 @@
         debugStatus("DEBUG 3: window.ort ready");
         configureOrtWasmPath();
         debugTiming('wasmPaths configured', { wasmPaths: window.ort.env && window.ort.env.wasm && window.ort.env.wasm.wasmPaths });
+        logOrtWasmCapabilities();
         debugStatus("DEBUG 4: WASM path configured");
         resolve();
       };
