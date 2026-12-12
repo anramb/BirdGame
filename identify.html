@@ -2511,6 +2511,7 @@
             // Restore the user's last gain setting (persisted like Studio does)
             recorder.setGain(gainDb);
             updateGainDisplay();
+            document.getElementById('birdnetIdentifyBtn').disabled = false;
 
             // PHASE 2B: fire-and-forget SABAP2/occurrence dataset load. Never
             // blocks the rest of the app — if it fails, SA_OCCURRENCE.getState()
@@ -2926,7 +2927,7 @@
 
         function updateBirdNetButtonState() {
             const button = document.getElementById('birdnetIdentifyBtn');
-            if (button) button.disabled = !(birdNetEngine && birdNetEngine.isLoaded);
+            if (button) button.disabled = false;
         }
 
         function updateSaveRecordingButtonState() {
@@ -3016,7 +3017,6 @@
             }
             if (shouldShowOfflineModelPrompt) await showBirdnetOfflineModelPrompt();
             const button = document.getElementById('birdnetIdentifyBtn');
-            if (button) button.disabled = true;
             updateBirdNetLoadUi('BirdNET is loading…');
             try {
                 await ensureBirdNetLoaded({ textContent: '' }, false, null, null, {
@@ -5401,7 +5401,9 @@
             birdnetSemanticByScientificName = new Map();
             birdnetDisplayEligibilityByScientificName = new Map();
             const btn = document.getElementById('birdnetIdentifyBtn');
-            btn.disabled = true;
+            btn.disabled = false;
+            btn.textContent = 'Stop BirdNET Listening';
+            btn.classList.add('birdnet-listening');
             document.getElementById('progressSection').classList.remove('hidden');
             document.getElementById('engineIndicator').style.display = 'none';
 
@@ -6088,7 +6090,7 @@
                 birdnetSetProgress('Stop normal recording before starting BirdNET live listening.', null);
                 return;
             }
-            btn.disabled = true;
+            if (hasUploadedFile) btn.disabled = true;
             document.getElementById('progressSection').classList.remove('hidden');
             document.getElementById('resultsSection').classList.add('hidden');
             document.getElementById('qualitySection').classList.add('hidden');
@@ -7158,7 +7160,9 @@
             var dialog = document.getElementById('saveDialog');
             var button = document.getElementById('saveRecordingBtn');
             if (!source) {
-                if (button) button.disabled = true;
+            btn.disabled = false;
+            btn.textContent = 'Stop BirdNET Listening';
+            btn.classList.add('birdnet-listening');
                 return;
             }
             dialog.style.display = 'block';
