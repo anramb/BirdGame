@@ -44,6 +44,13 @@
       this.onWindowDropped = null; // (windowInfo) => {}
       this.onError = null;         // (error, windowInfo) => {}
 
+      // Diagnostic-only: fires once for the very first window (windowIndex 0)
+      // with a COPY of the exact pre-resample PCM samples, before inference.
+      // Set by the caller (e.g. identify.html) when first-window capture is
+      // needed. Does not affect processing — the original samples are passed
+      // to resamplePcm/runSingleWindow unchanged.
+      this.onFirstWindowCapture = null; // (samplesCopy, windowInfo) => {}
+
       this._buffer = new Float32Array(0);
       this._bufferSampleRate = null;
       this._queue = [];
@@ -135,6 +142,12 @@
         while (this._queue.length > 0 && !this._stopped) {
           const { samples, windowInfo } = this._queue.shift();
           try {
+            // Diagnostic-only: capture a copy of the first window's exact
+            // pre-resample samples before any processing. Fires once.
+            if (windowInfo.windowIndex === 0 && this.onFirstWindowCapture) {
+              try { this.onFirstWindowCapture(new Float32Array(samples), windowInfo); } catch (_) {}
+              this.onFirstWindowCapture = null; // fire once only
+            }
             const resampled = await this.engine.resamplePcm(samples, windowInfo.sampleRate, 32000);
             const topN = await this.engine.runSingleWindow(resampled, this.topNPerWindow);
             if (!this._stopped && this.onWindowResult) this.onWindowResult(topN, windowInfo);

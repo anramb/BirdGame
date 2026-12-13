@@ -1587,6 +1587,7 @@
                 <span>
                     <button type="button" onclick="birdnetDebugCopyLog()" style="font-size:0.85em;">Copy Log</button>
                     <button type="button" onclick="birdnetDebugClearLog()" style="font-size:0.85em;">Clear Log</button>
+                    <button type="button" id="birdnetDebugDownloadFirstWindow" onclick="birdnetDiagnosticDownloadFirstWindow()" style="font-size:0.85em; display:none;">Download 1st Window WAV</button>
                 </span>
             </div>
             <pre id="birdnetDebugLog" style="max-height:260px; overflow:auto; white-space:pre-wrap; margin:6px 0 0; color:#243447;"></pre>
@@ -2587,6 +2588,81 @@
             startupState.debugPcmChunksHandedOff = (startupState.debugPcmChunksHandedOff || 0) + 1;
             startupState.debugPcmSamplesHandedOff = (startupState.debugPcmSamplesHandedOff || 0) + samples.length;
             startupState.debugPcmDurationHandedOffSec = (startupState.debugPcmDurationHandedOffSec || 0) + durationSec;
+        }
+
+        // ===========================
+        // First-window diagnostic capture (diagnostic-only, gated on birdnetDebug=1)
+        // ===========================
+        let birdnetFirstWindowCapture = null; // { samples, windowInfo, stats, rawTop5 }
+
+        function birdnetDiagnosticAnalyzePcm(samples, sampleRate) {
+            const n = samples.length;
+            let min = Infinity, max = -Infinity, sumSq = 0;
+            let zeros = 0, nans = 0, infs = 0;
+            for (let i = 0; i < n; i++) {
+                const v = samples[i];
+                if (v !== v) { nans++; continue; }
+                if (v === Infinity || v === -Infinity) { infs++; continue; }
+                if (v === 0) zeros++;
+                if (v < min) min = v;
+                if (v > max) max = v;
+                sumSq += v * v;
+            }
+            const rms = n > 0 ? Math.sqrt(sumSq / n) : 0;
+            return {
+                totalSamples: n,
+                sampleRate: sampleRate,
+                durationSec: sampleRate > 0 ? n / sampleRate : 0,
+                minSample: n > 0 ? min : 0,
+                maxSample: n > 0 ? max : 0,
+                rms: rms,
+                rmsDb: rms > 0 ? 20 * Math.log10(rms) : -Infinity,
+                zeroSamples: zeros,
+                nanSamples: nans,
+                infinitySamples: infs,
+            };
+        }
+
+        function birdnetDiagnosticFloat32ToWavBlob(samples, sampleRate) {
+            const numSamples = samples.length;
+            const dataSize = numSamples * 2; // 16-bit PCM
+            const buffer = new ArrayBuffer(44 + dataSize);
+            const view = new DataView(buffer);
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + dataSize, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); // PCM
+            view.setUint16(22, 1, true); // mono
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true); // byte rate
+            view.setUint16(32, 2, true); // block align
+            view.setUint16(34, 16, true); // bits per sample
+            writeString(view, 36, 'data');
+            view.setUint32(40, dataSize, true);
+            let offset = 44;
+            for (let i = 0; i < numSamples; i++) {
+                const s = Math.max(-1, Math.min(1, samples[i]));
+                view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+                offset += 2;
+            }
+            return new Blob([buffer], { type: 'audio/wav' });
+        }
+
+        function birdnetDiagnosticDownloadFirstWindow() {
+            if (!birdnetFirstWindowCapture || !birdnetFirstWindowCapture.samples) {
+                console.warn('[BirdNET diagnostic] No first-window capture available');
+                return;
+            }
+            const cap = birdnetFirstWindowCapture;
+            const blob = birdnetDiagnosticFloat32ToWavBlob(cap.samples, cap.windowInfo.sampleRate);
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'birdnet-first-window-' + cap.windowInfo.sampleRate + 'Hz.wav';
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
         }
 
         if (birdnetDebugEnabled) {
@@ -5749,6 +5825,16 @@
                     if (!birdnetLiveActive || runId !== birdnetLiveRunId) return;
                     if (windowsCompleted === 0) {
                         birdnetDebugLog('First BirdNET window/inference result ready', { windowIndex: windowInfo.windowIndex });
+                        // Attach the raw Top-5 to the first-window capture for diagnostic correlation
+                        if (birdnetFirstWindowCapture && windowInfo.windowIndex === 0) {
+                            const rawTop5 = (topN || []).slice(0, 5).map((p) => ({
+                                rank: p.rank, sci: p.sci, com: p.com, confidence: p.confidence,
+                            }));
+                            birdnetFirstWindowCapture.rawTop5 = rawTop5;
+                            birdnetDebugLog('FIRST WINDOW RAW TOP-5 (before geographic/Protected Acoustic)', {
+                                candidates: rawTop5.map((c) => c.com + ' (' + c.sci + ') ' + (c.confidence * 100).toFixed(1) + '%'),
+                            });
+                        }
                     }
                     windowsCompleted++;
                     birdnetLiveSessionDetections.push({
@@ -6005,6 +6091,44 @@
                 processor.onWindowResult = windowResultHandler;
                 processor.onWindowDropped = windowDroppedHandler;
                 processor.onError = windowErrorHandler;
+                // Diagnostic-only: capture the exact first inference window
+                if (birdnetDebugEnabled) {
+                    const capturePreModelSamples = startupState.debugPcmSamplesHandedOff || 0;
+                    const capturePreModelChunks = startupState.debugPcmChunksHandedOff || 0;
+                    const captureRunId = runId;
+                    processor.onFirstWindowCapture = (samplesCopy, windowInfo) => {
+                        if (captureRunId !== birdnetLiveRunId) return;
+                        const stats = birdnetDiagnosticAnalyzePcm(samplesCopy, windowInfo.sampleRate);
+                        const preModelInWindow = Math.min(capturePreModelSamples, samplesCopy.length);
+                        const postHandoffInWindow = samplesCopy.length - preModelInWindow;
+                        birdnetFirstWindowCapture = {
+                            samples: samplesCopy,
+                            windowInfo: windowInfo,
+                            stats: stats,
+                            preModelSamples: preModelInWindow,
+                            preModelChunks: capturePreModelChunks,
+                            postHandoffSamples: postHandoffInWindow,
+                            rawTop5: null, // filled when onWindowResult fires for window 0
+                        };
+                        birdnetDebugLog('FIRST WINDOW CAPTURED', {
+                            totalSamples: stats.totalSamples,
+                            sampleRate: stats.sampleRate,
+                            durationSec: stats.durationSec,
+                            preModelSamples: preModelInWindow,
+                            preModelChunks: capturePreModelChunks,
+                            postHandoffSamples: postHandoffInWindow,
+                            minSample: stats.minSample,
+                            maxSample: stats.maxSample,
+                            rms: stats.rms,
+                            rmsDb: stats.rmsDb,
+                            zeroSamples: stats.zeroSamples,
+                            nanSamples: stats.nanSamples,
+                            infinitySamples: stats.infinitySamples,
+                        });
+                        const dlBtn = document.getElementById('birdnetDebugDownloadFirstWindow');
+                        if (dlBtn) dlBtn.style.display = '';
+                    };
+                }
                 birdnetLiveProcessor = processor;
                 birdnetDebugLog('ContinuousBirdNetProcessor construction complete', processorOptions);
 
