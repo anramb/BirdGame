@@ -2478,6 +2478,117 @@
             }
         }
 
+        let birdnetDebugHeartbeatState = null;
+
+        function birdnetDebugSessionIntervals() {
+            const intervals = [];
+            let start = null;
+            (birdnetDebugEntries || []).forEach((entry) => {
+                if (entry.eventName === 'InferenceSession.create() START') {
+                    start = entry;
+                } else if (entry.eventName === 'InferenceSession.create() COMPLETE' && start) {
+                    intervals.push({
+                        startElapsedMs: start.elapsedMs,
+                        endElapsedMs: entry.elapsedMs,
+                        durationMs: entry.elapsedMs - start.elapsedMs,
+                    });
+                    start = null;
+                }
+            });
+            return intervals;
+        }
+
+        function birdnetDebugStartHeartbeat(runId) {
+            if (!birdnetDebugEnabled) return;
+            if (birdnetDebugHeartbeatState) {
+                clearInterval(birdnetDebugHeartbeatState.timer);
+            }
+            const intervalMs = 100;
+            const startedAt = performance.now();
+            birdnetDebugHeartbeatState = {
+                runId,
+                timer: null,
+                startedAt,
+                lastAt: startedAt,
+                count: 0,
+                maxDelayMs: 0,
+            };
+            birdnetDebugHeartbeatState.timer = setInterval(() => {
+                const state = birdnetDebugHeartbeatState;
+                if (!state || state.runId !== runId) return;
+                const now = performance.now();
+                const actualIntervalMs = now - state.lastAt;
+                const eventLoopDelayMs = Math.max(0, actualIntervalMs - intervalMs);
+                state.lastAt = now;
+                state.count++;
+                state.maxDelayMs = Math.max(state.maxDelayMs, eventLoopDelayMs);
+                if (eventLoopDelayMs >= 250) {
+                    birdnetDebugLog('Main-thread heartbeat delay', {
+                        runId,
+                        actualIntervalMs,
+                        eventLoopDelayMs,
+                    });
+                }
+            }, intervalMs);
+            birdnetDebugLog('Main-thread heartbeat START', { runId, scheduledIntervalMs: intervalMs });
+        }
+
+        function birdnetDebugStopHeartbeat(runId, reason) {
+            if (!birdnetDebugEnabled) return;
+            const state = birdnetDebugHeartbeatState;
+            if (!state || state.runId !== runId) return;
+            clearInterval(state.timer);
+            birdnetDebugHeartbeatState = null;
+            birdnetDebugLog('Main-thread heartbeat SUMMARY', {
+                runId,
+                reason,
+                heartbeatCount: state.count,
+                durationMs: performance.now() - state.startedAt,
+                maxEventLoopDelayMs: state.maxDelayMs,
+                sessionCreateIntervals: birdnetDebugSessionIntervals(),
+            });
+        }
+
+        function birdnetDebugRecordPcmChunk(startupState, runId, samples, sampleRate, phase) {
+            if (!birdnetDebugEnabled || !startupState || !samples || !samples.length) return;
+            const now = performance.now();
+            const sampleCount = samples.length;
+            const durationSec = sampleRate > 0 ? sampleCount / sampleRate : 0;
+            startupState.debugPcmCallbacks = (startupState.debugPcmCallbacks || 0) + 1;
+            startupState.debugPcmSamplesReceived = (startupState.debugPcmSamplesReceived || 0) + sampleCount;
+            startupState.debugPcmDurationReceivedSec = (startupState.debugPcmDurationReceivedSec || 0) + durationSec;
+            const previousAt = startupState.debugLastPcmAt;
+            startupState.debugLastPcmAt = now;
+            if (startupState.debugPcmCallbacks === 1 || startupState.debugPcmCallbacks % 25 === 0) {
+                birdnetDebugLog('PCM callback accounting', {
+                    runId,
+                    phase,
+                    callbackCount: startupState.debugPcmCallbacks,
+                    sampleCount,
+                    sampleRate,
+                    intervalSincePreviousMs: previousAt == null ? null : now - previousAt,
+                    cumulativeSamplesReceived: startupState.debugPcmSamplesReceived,
+                    cumulativeDurationReceivedSec: startupState.debugPcmDurationReceivedSec,
+                });
+            }
+        }
+
+        function birdnetDebugRecordPcmAccepted(startupState, samples, sampleRate) {
+            if (!birdnetDebugEnabled || !startupState || !samples || !samples.length) return;
+            const durationSec = sampleRate > 0 ? samples.length / sampleRate : 0;
+            startupState.debugPcmChunksAccepted = (startupState.debugPcmChunksAccepted || 0) + 1;
+            startupState.debugPcmSamplesAccepted = (startupState.debugPcmSamplesAccepted || 0) + samples.length;
+            startupState.debugPcmDurationAcceptedSec = (startupState.debugPcmDurationAcceptedSec || 0) + durationSec;
+        }
+
+        function birdnetDebugRecordPcmHandoff(startupState, samples, sampleRate) {
+            if (!birdnetDebugEnabled || !startupState || !samples || !samples.length) return;
+            const durationSec = sampleRate > 0 ? samples.length / sampleRate : 0;
+            startupState.debugPcmChunksHandedOff = (startupState.debugPcmChunksHandedOff || 0) + 1;
+            startupState.debugPcmSamplesHandedOff = (startupState.debugPcmSamplesHandedOff || 0) + samples.length;
+            startupState.debugPcmDurationHandedOffSec = (startupState.debugPcmDurationHandedOffSec || 0) + durationSec;
+        }
+
         if (birdnetDebugEnabled) {
             document.getElementById('birdnetDebugPanel').hidden = false;
             birdnetDebugLog('Debug panel activated', {
@@ -5166,6 +5277,7 @@
             birdnetLiveActive = false;
             birdnetLiveStarting = false;
             birdnetLiveRunId++;
+            birdnetDebugStopHeartbeat(stoppedRunId, 'stop');
 
             const processor = birdnetLiveProcessor;
             const liveRecorder = birdnetLiveRecorder;
@@ -5379,6 +5491,21 @@
             birdnetLiveSessionId = null;
             birdnetLiveSessionStartedAt = null;
             birdnetLiveSessionDetections = [];
+            if (startupState) {
+                birdnetDebugLog('PCM startup buffer SUMMARY', {
+                    runId: stoppedRunId,
+                    callbacksReceived: startupState.debugPcmCallbacks || 0,
+                    chunksAccepted: startupState.debugPcmChunksAccepted || 0,
+                    samplesReceived: startupState.debugPcmSamplesReceived || 0,
+                    durationReceivedSec: startupState.debugPcmDurationReceivedSec || 0,
+                    chunksHandedOff: startupState.debugPcmChunksHandedOff || 0,
+                    samplesHandedOff: startupState.debugPcmSamplesHandedOff || 0,
+                    durationHandedOffSec: startupState.debugPcmDurationHandedOffSec || 0,
+                    acceptedMatchesHandoff: (startupState.debugPcmSamplesAccepted || 0) === (startupState.debugPcmSamplesHandedOff || 0),
+                    acceptedSamples: startupState.debugPcmSamplesAccepted || 0,
+                    acceptedDurationSec: startupState.debugPcmDurationAcceptedSec || 0,
+                });
+            }
             if (birdnetLiveStartupState === startupState) birdnetLiveStartupState = null;
             if (birdnetLiveRunId === stoppedRunId + 1 && !birdnetLiveActive && !birdnetLiveStarting) {
                 const progressSection = document.getElementById('progressSection');
@@ -5422,6 +5549,7 @@
                 };
                 birdnetLiveStartupState = startupState;
                 const isCurrentRun = () => birdnetLiveRunId === runId && !startupState.cancelled;
+                birdnetDebugStartHeartbeat(runId);
 
                 birdnetSetProgress('Loading BirdNET V3 model…', 5);
                 const modelPromise = ensureBirdNetLoaded({ textContent: '' }, false, null, null).then((loaded) => {
@@ -5548,6 +5676,13 @@
 
                 const preModelPcmHandler = (samples, sampleRate) => {
                     if (!isCurrentRun()) return;
+                    birdnetDebugRecordPcmChunk(
+                        startupState,
+                        runId,
+                        samples,
+                        sampleRate,
+                        startupState.handoffComplete ? 'direct-feed' : 'pre-model'
+                    );
                     if (!firstPcmReceived) {
                         firstPcmReceived = true;
                         birdnetDebugLog('First microphone PCM data received', { samples: samples.length, sampleRate });
@@ -5580,6 +5715,7 @@
                     }
                     startupState.buffer.push({ samples: copiedSamples, sampleRate });
                     startupState.bufferedDurationSec += chunkDurationSec;
+                    birdnetDebugRecordPcmAccepted(startupState, copiedSamples, sampleRate);
                     if (!startupState.firstBufferedChunkLogged) {
                         startupState.firstBufferedChunkLogged = true;
                         birdnetDebugLog('First PCM chunk buffered', { sampleCount: copiedSamples.length, sampleRate });
@@ -5879,6 +6015,7 @@
                 startupState.handoffInProgress = true;
                 const bufferedChunks = startupState.buffer;
                 for (const bufferedChunk of bufferedChunks) {
+                    birdnetDebugRecordPcmHandoff(startupState, bufferedChunk.samples, bufferedChunk.sampleRate);
                     processor.feedAudioStream(bufferedChunk.samples, bufferedChunk.sampleRate);
                 }
                 startupState.buffer = [];
@@ -5891,6 +6028,7 @@
                 });
                 liveRecorder.onRawPcmChunk = (samples, sampleRate) => {
                     if (!isCurrentRun() || !startupState.handoffComplete) return;
+                    birdnetDebugRecordPcmChunk(startupState, runId, samples, sampleRate, 'direct-feed');
                     if (!startupState.firstDirectChunkLogged) {
                         startupState.firstDirectChunkLogged = true;
                         birdnetDebugLog('First PCM fed directly after handoff');
@@ -5907,6 +6045,7 @@
                     birdnetDebugLog('Late startup completion ignored after cancellation', { runId, message: err && err.message });
                     return;
                 }
+                birdnetDebugStopHeartbeat(runId, 'startup-error');
                 console.error('[BirdNET production live] failed to start:', err);
                 birdnetLiveActive = false;
                 birdnetLiveStarting = false;
