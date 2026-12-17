@@ -5771,22 +5771,21 @@
                         processor.feedAudioStream(samples, sampleRate);
                         return;
                     }
+                    if (startupState.bufferLimitReached) {
+                        // Buffer is already full — silently drop incoming chunks
+                        // while waiting for the model to finish loading.
+                        return;
+                    }
                     const copiedSamples = samples.slice();
                     const chunkDurationSec = sampleRate > 0 ? copiedSamples.length / sampleRate : 0;
                     if (startupState.bufferedDurationSec + chunkDurationSec > BIRDNET_PREMODEL_MAX_SECONDS) {
                         startupState.bufferLimitReached = true;
-                        birdnetDebugLog('Pre-model PCM buffer limit reached', {
+                        birdnetDebugLog('Pre-model PCM buffer limit reached — waiting for model', {
                             maxSeconds: BIRDNET_PREMODEL_MAX_SECONDS,
                             bufferedDurationSec: startupState.bufferedDurationSec,
                             incomingChunkDurationSec: chunkDurationSec,
                         });
-                        birdnetSetProgress('BirdNET model took too long to start; recording stopped safely.', null);
-                        void stopBirdNetLiveIdentification().then(() => {
-                            if (birdnetLiveRunId === runId + 1 && !birdnetLiveActive && !birdnetLiveStarting) {
-                                document.getElementById('progressSection').classList.remove('hidden');
-                                birdnetSetProgress('Recording stopped safely because the BirdNET startup buffer limit was reached.', null);
-                            }
-                        });
+                        birdnetSetProgress('Recording… BirdNET model still loading (buffer full, waiting).', null);
                         return;
                     }
                     startupState.buffer.push({ samples: copiedSamples, sampleRate });
