@@ -240,7 +240,9 @@
     const configureOrtWasmPath = () => {
       if (window.ort && window.ort.env && window.ort.env.wasm) {
         window.ort.env.wasm.wasmPaths = "https://anramb.github.io/BirdGame/models/onnxruntime/";
+        window.ort.env.wasm.proxy = true;
         console.log("[BIRDNET DEBUG] ORT wasmPaths configured", window.ort.env.wasm.wasmPaths);
+        console.log("[BIRDNET DEBUG] ORT wasm.proxy enabled:", window.ort.env.wasm.proxy);
       } else {
         console.error("[BIRDNET DEBUG] ORT wasmPaths could not be configured: window.ort.env.wasm unavailable");
       }
