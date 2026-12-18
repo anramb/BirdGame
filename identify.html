@@ -6092,20 +6092,20 @@
                 processor.onError = windowErrorHandler;
                 // Diagnostic-only: capture the exact first inference window
                 if (birdnetDebugEnabled) {
-                    const capturePreModelSamples = startupState.debugPcmSamplesHandedOff || 0;
-                    const capturePreModelChunks = startupState.debugPcmChunksHandedOff || 0;
                     const captureRunId = runId;
                     processor.onFirstWindowCapture = (samplesCopy, windowInfo) => {
                         if (captureRunId !== birdnetLiveRunId) return;
                         const stats = birdnetDiagnosticAnalyzePcm(samplesCopy, windowInfo.sampleRate);
-                        const preModelInWindow = Math.min(capturePreModelSamples, samplesCopy.length);
+                        const handedOffSamples = startupState.debugPcmSamplesHandedOff || 0;
+                        const handedOffChunks = startupState.debugPcmChunksHandedOff || 0;
+                        const preModelInWindow = Math.min(handedOffSamples, samplesCopy.length);
                         const postHandoffInWindow = samplesCopy.length - preModelInWindow;
                         birdnetFirstWindowCapture = {
                             samples: samplesCopy,
                             windowInfo: windowInfo,
                             stats: stats,
                             preModelSamples: preModelInWindow,
-                            preModelChunks: capturePreModelChunks,
+                            preModelChunks: handedOffChunks,
                             postHandoffSamples: postHandoffInWindow,
                             rawTop5: null, // filled when onWindowResult fires for window 0
                         };
@@ -6114,7 +6114,7 @@
                             sampleRate: stats.sampleRate,
                             durationSec: stats.durationSec,
                             preModelSamples: preModelInWindow,
-                            preModelChunks: capturePreModelChunks,
+                            preModelChunks: handedOffChunks,
                             postHandoffSamples: postHandoffInWindow,
                             minSample: stats.minSample,
                             maxSample: stats.maxSample,
