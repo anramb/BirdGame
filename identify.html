@@ -3067,7 +3067,7 @@
             const ensureStart = birdnetDebugEnabled ? performance.now() : 0;
             birdnetDebugLog('ensureBirdNetLoaded() start', { alreadyLoaded: !!(birdNetEngine && birdNetEngine.isLoaded), promiseInFlight: !!birdnetLoadPromise });
             if (!birdNetEngine) {
-                birdNetEngine = new BirdNetInference();
+                birdNetEngine = new BirdNetWorkerProxy();
             }
             if (birdNetEngine.isLoaded) {
                 birdnetDebugLog('ensureBirdNetLoaded() complete — existing session reused', { durationMs: birdnetDebugEnabled ? performance.now() - ensureStart : undefined });
@@ -3451,6 +3451,8 @@
             table.style.display = 'table';
         }
 
+        let continuousTestRunId = null;
+
         async function testContinuousBirdNet() {
             const progressEl = document.getElementById('continuousBirdNetProgress');
 
@@ -3470,7 +3472,8 @@
                 const { samples, sampleRate, duration } = await birdNetEngine.decodeMono(userAudioSource);
 
                 continuousAccumulator = new BirdDetectionAccumulator();
-                continuousProcessor = new ContinuousBirdNetProcessor(birdNetEngine, { windowSec: 3, maxQueueSize: 2 });
+                continuousTestRunId = Date.now();
+                const testRunId = continuousTestRunId;
 
                 // PHASE 2B: best-effort Geo context, once for this whole run
                 // (never blocks starting the test — if it fails/denied, every
@@ -3481,11 +3484,15 @@
 
                 let windowsCompleted = 0;
                 let windowsDropped = 0;
-                continuousProcessor.onWindowResult = (topN, windowInfo) => {
+
+                // Save and set callbacks on the Worker proxy
+                const prevOnWindowResult = birdNetEngine.onWindowResult;
+                const prevOnWindowDropped = birdNetEngine.onWindowDropped;
+                const prevOnWindowError = birdNetEngine.onWindowError;
+
+                birdNetEngine.onWindowResult = (topN, windowInfo) => {
+                    if (testRunId !== continuousTestRunId) return;
                     windowsCompleted++;
-                    // PHASE 2B: attach Geo + SABAP2 evidence for the window's
-                    // top raw prediction — additive only, topN itself (the
-                    // raw acoustic Top-N) is passed through unchanged below.
                     let evidence = null;
                     try {
                         const enriched = enrichTopPrediction(topN[0]);
@@ -3500,39 +3507,45 @@
                         `${windowsCompleted} completed, ${windowsDropped} dropped (backpressure).`;
                     console.log('[Continuous BirdNET] window result:', windowInfo, topN, evidence);
                 };
-                continuousProcessor.onWindowDropped = (windowInfo) => {
+                birdNetEngine.onWindowDropped = (windowInfo) => {
+                    if (testRunId !== continuousTestRunId) return;
                     windowsDropped++;
                     console.warn('[Continuous BirdNET] window dropped (backpressure):', windowInfo);
                 };
-                continuousProcessor.onError = (err, windowInfo) => {
+                birdNetEngine.onWindowError = (err, windowInfo) => {
+                    if (testRunId !== continuousTestRunId) return;
                     console.error('[Continuous BirdNET] window failed:', windowInfo, err);
                 };
 
-                // Simulate progressive delivery: feed ~4096-sample pieces (same
-                // size BirdRecorder's live raw-PCM tap would deliver) with a
-                // short delay between pieces, rather than dumping the whole
-                // decoded recording in at once — this exercises the SAME
-                // arrival pattern a live microphone stream would produce.
+                birdNetEngine.startRun(testRunId, {
+                    windowSec: 3,
+                    strideSec: 3,
+                    maxQueueSize: 2,
+                    topNPerWindow: 5,
+                });
+                continuousProcessor = { _workerRunId: testRunId };
+
+                // Simulate progressive delivery: feed ~4096-sample pieces
                 const chunkSize = 4096;
                 let offset = 0;
                 progressEl.textContent = `Streaming ${duration.toFixed(1)}s of audio progressively…`;
 
                 await new Promise((resolve) => {
                     function pushNextChunk() {
-                        if (!continuousProcessor || offset >= samples.length) {
+                        if (testRunId !== continuousTestRunId || offset >= samples.length) {
                             resolve();
                             return;
                         }
                         const chunk = samples.subarray(offset, Math.min(offset + chunkSize, samples.length));
-                        continuousProcessor.feedAudioStream(chunk, sampleRate);
+                        birdNetEngine.feedPcm(chunk, sampleRate, testRunId, 'live');
                         offset += chunkSize;
                         continuousSimTimer = setTimeout(pushNextChunk, 15);
                     }
                     pushNextChunk();
                 });
 
-                if (continuousProcessor) {
-                    continuousProcessor.flush(); // process any short leftover window
+                if (testRunId === continuousTestRunId) {
+                    birdNetEngine.flushRun(testRunId);
                     progressEl.textContent =
                         `Done streaming ${duration.toFixed(1)}s. ${windowsCompleted} window(s) completed, ` +
                         `${windowsDropped} dropped. Click Stop to reset, or run again.`;
@@ -3548,10 +3561,13 @@
                 clearTimeout(continuousSimTimer);
                 continuousSimTimer = null;
             }
-            if (continuousProcessor) {
+            if (continuousProcessor && continuousProcessor._workerRunId) {
+                birdNetEngine.stopRun(continuousProcessor._workerRunId);
+            } else if (continuousProcessor && continuousProcessor.stop) {
                 continuousProcessor.stop();
-                continuousProcessor = null;
             }
+            continuousProcessor = null;
+            continuousTestRunId = null;
             const progressEl = document.getElementById('continuousBirdNetProgress');
             if (progressEl) progressEl.textContent = 'Stopped.';
         }
@@ -5398,8 +5414,8 @@
             }
             if (birdnetLiveOverlapTest && birdnetLiveOverlapTest.enabled) {
                 const overlap = birdnetLiveOverlapTest;
-                const queueLengthAtStop = processor && processor._queue ? processor._queue.length : null;
-                const processingAtStop = processor ? processor._processing : null;
+                const queueLengthAtStop = null; // Worker-internal; not accessible from main thread
+                const processingAtStop = null;
                 const retained = birdnetLiveCandidateAggregator ? birdnetLiveCandidateAggregator.getAll() : [];
                 const retainedBySci = new Map(retained.map((record) => [record.sci, record]));
                 const trackedSummary = {};
@@ -5435,8 +5451,8 @@
             }
             if (birdnetLiveTop20Test && birdnetLiveTop20Test.enabled) {
                 const top20 = birdnetLiveTop20Test;
-                const queueLengthAtStop = processor && processor._queue ? processor._queue.length : null;
-                const processingAtStop = processor ? processor._processing : null;
+                const queueLengthAtStop = null; // Worker-internal; not accessible from main thread
+                const processingAtStop = null;
                 const retained = birdnetLiveCandidateAggregator ? birdnetLiveCandidateAggregator.getAll() : [];
                 const retainedBySci = new Map(retained.map((record) => [record.sci, record]));
                 const top20Summary = {};
@@ -5531,7 +5547,12 @@
             birdnetLiveRecorder = null;
             birdnetLiveCandidateAggregator = null;
             if (liveRecorder) liveRecorder.onRawPcmChunk = null;
-            if (processor) processor.stop();
+            // Stop the Worker streaming run (keeps session alive for reuse)
+            if (processor && processor.stopRun) {
+                processor.stopRun(stoppedRunId);
+            } else if (processor && processor.stop) {
+                processor.stop();
+            }
             if (liveRecorder) {
                 const returnedBlob = await liveRecorder.stop();
                 if (returnedBlob) {
@@ -5717,7 +5738,7 @@
                     enabled: true,
                     startedAt,
                     windowSec: 3,
-                    strideSec: processor.strideSec,
+                    strideSec: processorOptions.strideSec,
                     completedWindows: 0,
                     droppedWindows: 0,
                     failedWindows: 0,
@@ -5763,12 +5784,12 @@
                         firstPcmReceived = true;
                         birdnetDebugLog('First microphone PCM data received', { samples: samples.length, sampleRate });
                     }
-                    if (startupState.handoffComplete && processor && processor.feedAudioStream) {
+                    if (startupState.handoffComplete && birdNetEngine && birdNetEngine.isLoaded) {
                         if (!startupState.firstDirectChunkLogged) {
                             startupState.firstDirectChunkLogged = true;
                             birdnetDebugLog('First PCM fed directly after handoff');
                         }
-                        processor.feedAudioStream(samples, sampleRate);
+                        birdNetEngine.feedPcm(samples, sampleRate, runId, 'live');
                         return;
                     }
                     if (startupState.bufferLimitReached) {
@@ -5820,7 +5841,7 @@
                     startBirdNetLiveSpectrogram(liveRecorder, runId);
                     return true;
                 });
-                processor.onWindowResult = (topN, windowInfo) => {
+                birdNetEngine.onWindowResult = (topN, windowInfo, _msgRunId, _msgDiag) => {
                     if (!birdnetLiveActive || runId !== birdnetLiveRunId) return;
                     if (windowsCompleted === 0) {
                         birdnetDebugLog('First BirdNET window/inference result ready', { windowIndex: windowInfo.windowIndex });
@@ -5912,7 +5933,7 @@
                         birdnetLiveTop20Test.maxWindowIndex = Math.max(birdnetLiveTop20Test.maxWindowIndex, windowInfo.windowIndex);
                         birdnetLiveTop20Test.maxQueueLength = Math.max(
                             birdnetLiveTop20Test.maxQueueLength,
-                            processor._queue ? processor._queue.length : 0
+                            _msgDiag ? _msgDiag.queueDepthBefore : 0
                         );
                         const top20Tracked = {
                             brownHoodedKingfisher: topN.find((candidate) => candidate.sci === 'Halcyon albiventris'),
@@ -6034,7 +6055,7 @@
                         null
                     );
                 };
-                processor.onWindowDropped = (windowInfo) => {
+                birdNetEngine.onWindowDropped = (windowInfo, _msgRunId) => {
                     if (runId !== birdnetLiveRunId) return;
                     windowsDropped++;
                     if (birdnetLiveWindowTiming) birdnetLiveWindowTiming.droppedWindows = windowsDropped;
@@ -6050,11 +6071,9 @@
                         windowInfo,
                         windowsCompleted,
                         windowsDropped,
-                        queueLength: processor._queue ? processor._queue.length : null,
-                        processing: processor._processing,
                     });
                 };
-                processor.onError = (err, windowInfo) => {
+                birdNetEngine.onWindowError = (err, windowInfo, _msgRunId) => {
                     if (runId !== birdnetLiveRunId) return;
                     windowsFailed++;
                     if (birdnetLiveWindowTiming) birdnetLiveWindowTiming.failedWindows = windowsFailed;
@@ -6072,8 +6091,6 @@
                         processedSuccessfully: false,
                         windowsCompleted,
                         windowsDropped,
-                        queueLength: processor._queue ? processor._queue.length : null,
-                        processing: processor._processing,
                     });
                 };
                 const [loaded, started] = await Promise.all([modelPromise, recorderStartPromise]);
@@ -6083,29 +6100,25 @@
                 }
                 if (!loaded || !started) throw new Error('BirdNET model or microphone could not be started.');
 
-                const windowResultHandler = processor.onWindowResult;
-                const windowDroppedHandler = processor.onWindowDropped;
-                const windowErrorHandler = processor.onError;
-                processor = new ContinuousBirdNetProcessor(birdNetEngine, processorOptions);
-                processor.onWindowResult = windowResultHandler;
-                processor.onWindowDropped = windowDroppedHandler;
-                processor.onError = windowErrorHandler;
                 // Diagnostic-only: capture the exact first inference window
+                // (sent back from the Worker as a 'first-window-capture' message)
                 if (birdnetDebugEnabled) {
                     const captureRunId = runId;
-                    processor.onFirstWindowCapture = (samplesCopy, windowInfo) => {
+                    birdNetEngine.onFirstWindowCapture = (samplesCopy, windowInfo, _msgRunId, sourceAccounting) => {
                         if (captureRunId !== birdnetLiveRunId) return;
                         const stats = birdnetDiagnosticAnalyzePcm(samplesCopy, windowInfo.sampleRate);
-                        const handedOffSamples = startupState.debugPcmSamplesHandedOff || 0;
-                        const handedOffChunks = startupState.debugPcmChunksHandedOff || 0;
-                        const preModelInWindow = Math.min(handedOffSamples, samplesCopy.length);
-                        const postHandoffInWindow = samplesCopy.length - preModelInWindow;
+                        // Source accounting comes from the Worker, which
+                        // tracks how many buffer/live chunks it received
+                        // before the first window was assembled.
+                        const preModelInWindow = sourceAccounting ? sourceAccounting.preModelSamples : 0;
+                        const preModelChunks = sourceAccounting ? sourceAccounting.preModelChunks : 0;
+                        const postHandoffInWindow = samplesCopy.length - Math.min(preModelInWindow, samplesCopy.length);
                         birdnetFirstWindowCapture = {
                             samples: samplesCopy,
                             windowInfo: windowInfo,
                             stats: stats,
-                            preModelSamples: preModelInWindow,
-                            preModelChunks: handedOffChunks,
+                            preModelSamples: Math.min(preModelInWindow, samplesCopy.length),
+                            preModelChunks: preModelChunks,
                             postHandoffSamples: postHandoffInWindow,
                             rawTop5: null, // filled when onWindowResult fires for window 0
                         };
@@ -6113,8 +6126,8 @@
                             totalSamples: stats.totalSamples,
                             sampleRate: stats.sampleRate,
                             durationSec: stats.durationSec,
-                            preModelSamples: preModelInWindow,
-                            preModelChunks: handedOffChunks,
+                            preModelSamples: Math.min(preModelInWindow, samplesCopy.length),
+                            preModelChunks: preModelChunks,
                             postHandoffSamples: postHandoffInWindow,
                             minSample: stats.minSample,
                             maxSample: stats.maxSample,
@@ -6128,23 +6141,32 @@
                         if (dlBtn) dlBtn.style.display = '';
                     };
                 }
-                birdnetLiveProcessor = processor;
-                birdnetDebugLog('ContinuousBirdNetProcessor construction complete', processorOptions);
+                // Start the Worker streaming run — the Worker assembles
+                // windows, resamples, and runs inference internally.
+                birdNetEngine.startRun(runId, {
+                    windowSec: processorOptions.windowSec,
+                    strideSec: processorOptions.strideSec,
+                    maxQueueSize: processorOptions.maxQueueSize,
+                    topNPerWindow: processorOptions.topNPerWindow,
+                    captureFirstWindow: birdnetDebugEnabled,
+                });
+                birdnetLiveProcessor = birdNetEngine; // for stop reference
+                birdnetDebugLog('Worker streaming run started', processorOptions);
 
                 if (!isCurrentRun()) {
-                    birdnetDebugLog('Processor creation ignored after cancellation', { runId });
+                    birdnetDebugLog('Worker start-run ignored after cancellation', { runId });
                     return;
                 }
                 startupState.handoffInProgress = true;
                 const bufferedChunks = startupState.buffer;
                 for (const bufferedChunk of bufferedChunks) {
                     birdnetDebugRecordPcmHandoff(startupState, bufferedChunk.samples, bufferedChunk.sampleRate);
-                    processor.feedAudioStream(bufferedChunk.samples, bufferedChunk.sampleRate);
+                    birdNetEngine.feedPcm(bufferedChunk.samples, bufferedChunk.sampleRate, runId, 'buffer');
                 }
                 startupState.buffer = [];
                 startupState.handoffComplete = true;
                 startupState.handoffInProgress = false;
-                birdnetDebugLog('Buffered PCM handed off', {
+                birdnetDebugLog('Buffered PCM handed off to Worker', {
                     runId,
                     chunkCount: bufferedChunks.length,
                     bufferedDurationSec: startupState.bufferedDurationSec,
@@ -6156,7 +6178,7 @@
                         startupState.firstDirectChunkLogged = true;
                         birdnetDebugLog('First PCM fed directly after handoff');
                     }
-                    processor.feedAudioStream(samples, sampleRate);
+                    birdNetEngine.feedPcm(samples, sampleRate, runId, 'live');
                 };
                 birdnetLiveStarting = false;
                 birdnetDebugLog('BirdNET live recording/listening ready');
@@ -6200,11 +6222,6 @@
 
         async function processBirdNetUploadedFile() {
             const file = audioFile;
-            const processor = new ContinuousBirdNetProcessor(birdNetEngine, {
-                windowSec: 3,
-                maxQueueSize: 2,
-                topNPerWindow: 5,
-            });
             const accumulator = new BirdDetectionAccumulator();
             const candidateAggregator = createBirdNetProductionCandidateAggregator();
             let windowsCompleted = 0;
@@ -6212,74 +6229,114 @@
             let sampleRate = 0;
             let duration = 0;
             const uploadSessionDetections = [];
+            const uploadRunId = Date.now(); // unique run ID for this upload
 
             ensureGeoContext().catch((err) => {
                 console.warn('[BirdNET upload] Geo unavailable; continuing:', err);
             });
-            processor.onWindowResult = (topN, windowInfo) => {
-                windowsCompleted++;
-                sampleRate = windowInfo.sampleRate;
-                uploadSessionDetections.push({
-                    windowIndex: windowInfo.windowIndex,
-                    windowStartSec: windowInfo.windowStartSec,
-                    windowEndSec: windowInfo.windowEndSec,
-                    windowDurationSec: windowInfo.windowDurationSec,
-                    sampleRate: windowInfo.sampleRate,
-                    predictions: (topN || []).map((prediction) => ({
-                        rank: prediction.rank,
-                        idx: prediction.idx,
-                        id: prediction.id,
-                        sci: prediction.sci,
-                        com: prediction.com,
-                        confidence: prediction.confidence,
-                    })),
-                });
-                const evidenceByKey = enrichBirdNetCandidates(topN);
-                const evidence = evidenceByKey.get(productionCandidateKey(topN[0])) || null;
-                accumulator.addWindowResult(topN, windowInfo, evidence);
-                candidateAggregator.addWindowResult(topN, windowInfo, evidenceByKey);
-                console.log('[BirdNET upload][candidate aggregation]', {
-                    windowNumber: windowInfo.windowIndex + 1,
-                    rawTopN: topN.map((candidate) => ({
-                        rawRank: candidate.rank,
-                        commonName: candidate.com,
-                        scientificName: candidate.sci,
-                        rawAcousticScore: candidate.confidence,
-                    })),
-                    candidates: candidateAggregator.getAll().map((record) => ({
-                        commonName: record.com,
-                        scientificName: record.sci,
-                        bestScore: record.bestScore,
-                        latestScore: record.latestScore,
-                        detectionCount: record.detectionCount,
-                    })),
-                });
-                birdnetSetProgress('BirdNET upload processing… window ' + (windowInfo.windowIndex + 1) + ' done.', null);
-            };
-            processor.onWindowDropped = (windowInfo) => {
-                windowsDropped++;
-                console.warn('[BirdNET upload] window dropped:', windowInfo);
-            };
-            processor.onError = (err, windowInfo) => {
-                console.error('[BirdNET upload] window failed; continuing:', windowInfo, err);
-            };
+
+            // Use the Worker for uploaded-file streaming
+            const prevOnWindowResult = birdNetEngine.onWindowResult;
+            const prevOnWindowDropped = birdNetEngine.onWindowDropped;
+            const prevOnWindowError = birdNetEngine.onWindowError;
+            const prevOnRunStopped = birdNetEngine.onRunStopped;
 
             try {
                 const decoded = await birdNetEngine.decodeMono(file);
                 const samples = decoded.samples;
                 sampleRate = decoded.sampleRate;
                 duration = decoded.duration;
-                const chunkSize = 4096;
-                for (let offset = 0; offset < samples.length; offset += chunkSize) {
-                    processor.feedAudioStream(samples.subarray(offset, Math.min(offset + chunkSize, samples.length)), sampleRate);
-                    await new Promise((resolve) => setTimeout(resolve, 0));
-                }
-                processor.flush();
-                await waitForBirdNetProcessorDrain(processor);
-                processor.stop();
-            } catch (err) {
-                processor.stop();
-                throw err;
+
+                // Collect results until the run stops
+                await new Promise((resolve, reject) => {
+                    birdNetEngine.onWindowResult = (topN, windowInfo) => {
+                        windowsCompleted++;
+                        sampleRate = windowInfo.sampleRate;
+                        uploadSessionDetections.push({
+                            windowIndex: windowInfo.windowIndex,
+                            windowStartSec: windowInfo.windowStartSec,
+                            windowEndSec: windowInfo.windowEndSec,
+                            windowDurationSec: windowInfo.windowDurationSec,
+                            sampleRate: windowInfo.sampleRate,
+                            predictions: (topN || []).map((prediction) => ({
+                                rank: prediction.rank,
+                                idx: prediction.idx,
+                                id: prediction.id,
+                                sci: prediction.sci,
+                                com: prediction.com,
+                                confidence: prediction.confidence,
+                            })),
+                        });
+                        const evidenceByKey = enrichBirdNetCandidates(topN);
+                        const evidence = evidenceByKey.get(productionCandidateKey(topN[0])) || null;
+                        accumulator.addWindowResult(topN, windowInfo, evidence);
+                        candidateAggregator.addWindowResult(topN, windowInfo, evidenceByKey);
+                        console.log('[BirdNET upload][candidate aggregation]', {
+                            windowNumber: windowInfo.windowIndex + 1,
+                            rawTopN: topN.map((candidate) => ({
+                                rawRank: candidate.rank,
+                                commonName: candidate.com,
+                                scientificName: candidate.sci,
+                                rawAcousticScore: candidate.confidence,
+                            })),
+                            candidates: candidateAggregator.getAll().map((record) => ({
+                                commonName: record.com,
+                                scientificName: record.sci,
+                                bestScore: record.bestScore,
+                                latestScore: record.latestScore,
+                                detectionCount: record.detectionCount,
+                            })),
+                        });
+                        birdnetSetProgress('BirdNET upload processing… window ' + (windowInfo.windowIndex + 1) + ' done.', null);
+                    };
+                    birdNetEngine.onWindowDropped = (windowInfo) => {
+                        windowsDropped++;
+                        console.warn('[BirdNET upload] window dropped:', windowInfo);
+                    };
+                    birdNetEngine.onWindowError = (err, windowInfo) => {
+                        console.error('[BirdNET upload] window failed; continuing:', windowInfo, err);
+                    };
+                    birdNetEngine.onRunStopped = (_runId, _diag) => {
+                        resolve();
+                    };
+
+                    birdNetEngine.startRun(uploadRunId, {
+                        windowSec: 3,
+                        strideSec: 3,
+                        maxQueueSize: 2,
+                        topNPerWindow: 5,
+                    });
+
+                    const chunkSize = 4096;
+                    let chunksSent = 0;
+                    const sendChunks = async () => {
+                        for (let offset = 0; offset < samples.length; offset += chunkSize) {
+                            birdNetEngine.feedPcm(
+                                samples.subarray(offset, Math.min(offset + chunkSize, samples.length)),
+                                sampleRate,
+                                uploadRunId,
+                                'live'
+                            );
+                            chunksSent++;
+                            if (chunksSent % 10 === 0) {
+                                await new Promise((r) => setTimeout(r, 0));
+                            }
+                        }
+                        birdNetEngine.flushRun(uploadRunId);
+                        // Allow time for Worker to process remaining windows
+                        // then stop the run to trigger the run-stopped callback
+                        setTimeout(() => {
+                            birdNetEngine.stopRun(uploadRunId);
+                        }, 2000);
+                    };
+                    sendChunks().catch(reject);
+                });
+            } finally {
+                // Restore previous callbacks
+                birdNetEngine.onWindowResult = prevOnWindowResult;
+                birdNetEngine.onWindowDropped = prevOnWindowDropped;
+                birdNetEngine.onWindowError = prevOnWindowError;
+                birdNetEngine.onRunStopped = prevOnRunStopped;
             }
 
             if (!windowsCompleted) {

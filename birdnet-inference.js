@@ -874,5 +874,258 @@
     return caches.delete(CONFIG.CACHE_NAME);
   };
 
+  // -------------------------------------------------------------------
+  // BirdNetWorkerProxy — same public interface as BirdNetInference but
+  // routes ALL heavy processing (ORT init, model load, session create,
+  // resampling, inference) through a dedicated Web Worker.
+  //
+  // The main thread never loads ort.min.js or creates an inference
+  // session when the proxy is used. Only decodeMono() runs on the main
+  // thread (it uses AudioContext, which is Window-only).
+  // -------------------------------------------------------------------
+  class BirdNetWorkerProxy {
+    constructor() {
+      this.worker = null;
+      this.session = null; // compat — not used directly
+      this.labelRows = [];
+      this.isLoaded = false;
+      this.loadInfo = null;
+      this.loadedFromCache = false;
+      this._loadPromise = null;
+      this._loadResolve = null;
+      this._loadReject = null;
+      this._pendingIdentify = new Map();
+      this._nextRequestId = 0;
+
+      // Streaming callbacks — set by the caller (identify.html)
+      this.onWindowResult = null;
+      this.onWindowDropped = null;
+      this.onWindowError = null;
+      this.onFirstWindowCapture = null;
+      this.onRunStopped = null;
+      this.onInitProgress = null;
+    }
+
+    /**
+     * Creates the Worker and loads ORT + model + labels inside it.
+     * Returns a promise that resolves with loadInfo when the model is ready.
+     * Compatible with the existing ensureBirdNetLoaded() pattern.
+     */
+    async loadModel(onStatus, _onProgress) {
+      const status = onStatus || (() => {});
+      if (this.isLoaded) return this.loadInfo;
+      if (this._loadPromise) return this._loadPromise;
+
+      this._loadPromise = new Promise((resolve, reject) => {
+        this._loadResolve = resolve;
+        this._loadReject = reject;
+
+        status("Creating BirdNET Worker…");
+        this.worker = new Worker("birdnet-worker.js");
+        this.worker.onmessage = (e) => this._handleMessage(e, status);
+        this.worker.onerror = (e) => {
+          const errMsg = "BirdNET Worker error: " +
+            (e && e.message ? e.message : String(e));
+          console.error("[BirdNetWorkerProxy]", errMsg);
+          if (this._loadReject) {
+            this._loadReject(new Error(errMsg));
+            this._loadResolve = null;
+            this._loadReject = null;
+          }
+        };
+
+        status("Loading BirdNET model in Worker…");
+        this.worker.postMessage({
+          type: "init",
+          ortScriptUrl: "models/onnxruntime/ort.min.js",
+          wasmPaths: "https://anramb.github.io/BirdGame/models/onnxruntime/",
+          modelUrl: CONFIG.MODEL_URL,
+          labelsUrl: CONFIG.LABELS_URL,
+          offlineDbName: OFFLINE_DB_NAME,
+          offlineDbVersion: OFFLINE_DB_VERSION,
+          offlineAudioStore: OFFLINE_AUDIO_STORE,
+          offlineModelKey: OFFLINE_BIRDNET_MODEL_KEY,
+          offlineModelExpectedBytes: OFFLINE_BIRDNET_MODEL_EXPECTED_BYTES,
+          cacheName: CONFIG.CACHE_NAME,
+        });
+      });
+
+      try {
+        const result = await this._loadPromise;
+        return result;
+      } catch (err) {
+        this._loadPromise = null;
+        throw err;
+      }
+    }
+
+    /**
+     * Fallback: loads the model/labels from local files. For the Worker
+     * proxy this delegates to the standard Worker init path — the Worker
+     * will fetch the model from its configured URLs. This matches the
+     * existing behaviour where local file loading triggers the same model
+     * load, just with a different source.
+     */
+    async loadModelFromLocalFiles(_modelFile, _labelsFile, onStatus) {
+      // The Worker always loads from IndexedDB/Cache/network.
+      // Local file loading is not supported through the Worker path.
+      // Fall back to the standard loadModel which the Worker handles.
+      return this.loadModel(onStatus);
+    }
+
+    _handleMessage(e, statusFn) {
+      const msg = e.data;
+      const status = statusFn || (() => {});
+      switch (msg.type) {
+        case "init-progress":
+          status(msg.message);
+          if (this.onInitProgress) this.onInitProgress(msg.message);
+          break;
+
+        case "model-ready":
+          this.isLoaded = true;
+          this.loadInfo = msg.loadInfo;
+          this.labelRows = msg.labelRows || [];
+          status("BirdNET V3 model ready.");
+          if (this._loadResolve) {
+            this._loadResolve(this.loadInfo);
+            this._loadResolve = null;
+            this._loadReject = null;
+          }
+          break;
+
+        case "model-error":
+          status("BirdNET model failed: " + msg.error);
+          if (this._loadReject) {
+            this._loadReject(new Error(msg.error));
+            this._loadResolve = null;
+            this._loadReject = null;
+          }
+          break;
+
+        case "window-result":
+          if (this.onWindowResult) {
+            this.onWindowResult(msg.topN, msg.windowInfo, msg.runId, msg.diagnostics);
+          }
+          break;
+
+        case "window-dropped":
+          if (this.onWindowDropped) {
+            this.onWindowDropped(msg.windowInfo, msg.runId);
+          }
+          break;
+
+        case "window-error":
+          if (this.onWindowError) {
+            this.onWindowError(msg.error, msg.windowInfo, msg.runId);
+          }
+          break;
+
+        case "first-window-capture":
+          if (this.onFirstWindowCapture) {
+            this.onFirstWindowCapture(msg.samples, msg.windowInfo, msg.runId, msg.sourceAccounting);
+          }
+          break;
+
+        case "run-stopped":
+          if (this.onRunStopped) {
+            this.onRunStopped(msg.runId, msg.diagnostics);
+          }
+          break;
+
+        case "identify-result": {
+          const pending = this._pendingIdentify.get(msg.requestId);
+          if (pending) {
+            this._pendingIdentify.delete(msg.requestId);
+            pending.resolve({ topN: msg.topN, meta: msg.meta });
+          }
+          break;
+        }
+
+        case "identify-error": {
+          const pending = this._pendingIdentify.get(msg.requestId);
+          if (pending) {
+            this._pendingIdentify.delete(msg.requestId);
+            pending.reject(new Error(msg.error));
+          }
+          break;
+        }
+      }
+    }
+
+    // ---- Streaming API (used by identify.html) ----
+
+    startRun(runId, options) {
+      if (!this.worker) return;
+      this.worker.postMessage({ type: "start-run", runId, options });
+    }
+
+    feedPcm(samples, sampleRate, runId, source) {
+      if (!this.worker) return;
+      // Create a dedicated copy and transfer its buffer to avoid
+      // detaching any buffer the main thread still needs.
+      const copy = new Float32Array(samples);
+      this.worker.postMessage(
+        { type: "feed-pcm", samples: copy, sampleRate, runId, source },
+        [copy.buffer]
+      );
+    }
+
+    stopRun(runId) {
+      if (!this.worker) return;
+      this.worker.postMessage({ type: "stop-run", runId });
+    }
+
+    flushRun(runId) {
+      if (!this.worker) return;
+      this.worker.postMessage({ type: "flush", runId });
+    }
+
+    // ---- One-shot identify (compat with BirdNetInference.identify) ----
+
+    async identify(audioBlob, options, _onProgress) {
+      if (!this.isLoaded) {
+        throw new Error("BirdNetWorkerProxy: model not loaded.");
+      }
+      // Decode on main thread (AudioContext is Window-only)
+      const { samples, sampleRate } = await this.decodeMono(audioBlob);
+      const requestId = this._nextRequestId++;
+      const copy = new Float32Array(samples);
+      return new Promise((resolve, reject) => {
+        this._pendingIdentify.set(requestId, { resolve, reject });
+        this.worker.postMessage(
+          {
+            type: "run-full-inference",
+            samples: copy,
+            sampleRate,
+            options: options || {},
+            requestId,
+          },
+          [copy.buffer]
+        );
+      });
+    }
+
+    // ---- decodeMono: main thread only (no ORT needed) ----
+
+    async decodeMono(blob) {
+      const arrayBuffer = await blob.arrayBuffer();
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioContextClass();
+      let buffer;
+      try {
+        buffer = await ctx.decodeAudioData(arrayBuffer);
+      } finally {
+        await ctx.close();
+      }
+      return {
+        samples: new Float32Array(buffer.getChannelData(0)),
+        sampleRate: buffer.sampleRate,
+        duration: buffer.duration,
+      };
+    }
+  }
+
   root.BirdNetInference = BirdNetInference;
+  root.BirdNetWorkerProxy = BirdNetWorkerProxy;
 })(typeof window !== "undefined" ? window : global);
